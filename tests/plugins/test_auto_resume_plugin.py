@@ -4,6 +4,7 @@
 import json
 import time
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 import pytest
 
@@ -33,8 +34,8 @@ def plugin(tmp_path, monkeypatch):
             return handler(args, session_id=session_id, platform=platform, **context)
 
         def turn_ended(self, session_id=SESSION, **fields):
-            manager.invoke_hook("on_session_end", session_id=session_id, platform="cli", **{
-                "completed": False, "interrupted": False, "failure_class": None,
+            manager.invoke_hook("on_session_end", session_id=session_id, **{
+                "platform": "cli", "completed": False, "interrupted": False, "failure_class": None,
                 "failure_resets_at": None, **fields})
 
         def request_failed(self, provider, session_id=SESSION):
@@ -112,27 +113,78 @@ def test_every_class_a_usage_limit_arrives_as_is_resumed(plugin, failure_class):
     assert len(jobs()) == 1
 
 
-def test_state_file_with_only_the_basic_keys_works(plugin):
-    (plugin.hermes_home / "auto-resume-state.json").write_text(json.dumps(
-        {"enabled": True, "session_id": SESSION, "workdir": str(plugin.workdir)}), encoding="utf-8")
-    plugin.limit_hit()
-    [job] = jobs()
-    assert job["deliver"] == "local"
-
-
 def test_only_the_saved_session_is_resumed(plugin):
     plugin.command("on")
     plugin.limit_hit(resets_at=time.time() + 3600, session_id="another-session")
     assert jobs() == []
 
 
-def test_turning_on_elsewhere_moves_the_resume_to_that_session(plugin):
-    plugin.command("on")
-    plugin.limit_hit(resets_at=time.time() + 3600)
-    plugin.command("on", session_id="another-session")
-    assert jobs() == []
-    plugin.limit_hit(resets_at=time.time() + 3600, session_id="another-session")
+def test_two_sessions_each_keep_their_own_resume_a_minute_apart(plugin):
+    reset = time.time() + 3600
+    for session_id in (SESSION, "another-session"):
+        plugin.command("on", session_id=session_id)
+        plugin.limit_hit(resets_at=reset, session_id=session_id)
+    assert {job["name"]: run_time(job) for job in jobs()} == {
+        f"auto-resume-{SESSION}": pytest.approx(reset + 10, abs=2),
+        "auto-resume-another-session": pytest.approx(reset + 70, abs=2)}
+    plugin.command("off")
     assert [job["name"] for job in jobs()] == ["auto-resume-another-session"]
+
+
+def test_all_covers_every_chat_without_turning_it_on_there(plugin):
+    plugin.command("all")
+    assert plugin.command() == "Auto-resume is ON for every chat. No resume is scheduled."
+    for session_id in ("a", "b", "c"):
+        plugin.limit_hit(resets_at=time.time() + 3600, session_id=session_id)
+    times = sorted(run_time(job) for job in jobs())
+    assert len(times) == 3 and all(later - earlier >= 60 for earlier, later in pairwise(times))
+    plugin.turn_ended(completed=True, session_id="b")
+    assert sorted(job["name"] for job in jobs()) == ["auto-resume-a", "auto-resume-c"]
+
+
+def test_all_off_cancels_automatic_resumes_and_keeps_chosen_chats(plugin):
+    plugin.command("on")
+    plugin.command("all")
+    plugin.limit_hit(resets_at=time.time() + 3600)
+    plugin.limit_hit(resets_at=time.time() + 3600, session_id="automatic")
+    plugin.command("all off")
+    assert [job["name"] for job in jobs()] == [f"auto-resume-{SESSION}"]
+
+
+def test_off_leaves_one_chat_out_of_all(plugin):
+    plugin.command("all")
+    plugin.limit_hit(resets_at=time.time() + 3600)
+    plugin.command("off")
+    plugin.limit_hit(resets_at=time.time() + 3600)
+    assert jobs() == []
+    assert plugin.command() == "Auto-resume is OFF."
+
+
+@pytest.mark.parametrize("platform", ["subagent", "cron", "oneshot", "tool"])
+def test_all_skips_runs_that_are_not_chats(plugin, platform):
+    plugin.command("all")
+    plugin.limit_hit(resets_at=time.time() + 3600, platform=platform)
+    assert jobs() == []
+
+
+def test_all_answers_a_messaging_chat_in_that_chat(plugin, monkeypatch):
+    plugin.command("all")
+    for name, value in (("PLATFORM", "telegram"), ("CHAT_ID", "-100"), ("THREAD_ID", "7")):
+        monkeypatch.setenv(f"HERMES_SESSION_{name}", value)
+    plugin.limit_hit(resets_at=time.time() + 3600, platform="telegram")
+    assert jobs()[0]["deliver"] == "telegram:-100:7"
+
+
+def test_gives_up_after_five_resumes_without_a_finished_turn(plugin):
+    plugin.command("all")
+    for _ in range(5):
+        plugin.limit_hit(resets_at=time.time() + 3600)
+        fire_pending_job()
+    plugin.limit_hit(resets_at=time.time() + 3600)
+    assert not [job for job in jobs() if job["next_run_at"]]
+    plugin.turn_ended(completed=True)
+    plugin.limit_hit(resets_at=time.time() + 3600)
+    assert [job for job in jobs() if job["next_run_at"]]
 
 
 def test_turned_on_before_the_first_message_binds_the_session_that_follows(plugin, monkeypatch):
@@ -246,7 +298,7 @@ def test_messaging_session_answers_in_its_chat_and_local_session_stays_quiet(plu
     plugin.command("on", session_id="tg", platform="telegram",
                    source=SimpleNamespace(chat_id="-100", thread_id="7"))
     plugin.limit_hit(resets_at=time.time() + 3600, session_id="tg")
-    assert jobs()[0]["deliver"] == "telegram:-100:7"
+    assert [job["deliver"] for job in jobs()] == ["local", "telegram:-100:7"]
 
 
 @pytest.fixture
@@ -262,7 +314,7 @@ def run_script(plugin, monkeypatch):
             patch.setattr(time, "time", lambda: now + after)
             patch.setattr(subprocess, "run",
                           lambda argv, **_: calls.append(argv) or subprocess.CompletedProcess(argv, 3))
-            code = runpy.run_path(str(plugin.hermes_home / "scripts" / "auto_resume_session.py"))["main"]()
+            code = runpy.run_path(str(plugin.hermes_home / "scripts" / f"auto_resume_{SESSION}.py"))["main"]()
         return code, calls[0] if calls else None
     return run
 
@@ -273,15 +325,14 @@ def test_job_script_resumes_the_saved_session(plugin, run_script):
     code, argv = run_script(after=3700)
     assert code == 3  # a failed resume is a failed cron run
     assert argv[-6:] == ["chat", "--resume", SESSION, "--quiet", "--query",
-                         "Usage limit has reset. Continue seamlessly from where you left off."]
+                         "Usage limit has reset. Continue seamlessly from where you left off, and answer my last message if it went unanswered."]
 
 
 @pytest.mark.parametrize("change", [
     lambda plugin: plugin.command("off"),
-    lambda plugin: plugin.command("on", session_id="another-session"),
     lambda plugin: plugin.turn_ended(completed=True),
     lambda plugin: plugin.limit_hit(resets_at=time.time() + 9000),  # a newer limit has its own job
-], ids=["off", "moved", "continued", "newer-limit"])
+], ids=["off", "continued", "newer-limit"])
 def test_overdue_job_does_nothing_once_its_resume_is_obsolete(plugin, run_script, change):
     """The reset passed but cron has not fired yet (gateway down, or between two ticks)."""
     from cron.jobs import update_job

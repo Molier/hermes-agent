@@ -1,6 +1,6 @@
 name: auto-resume
-version: 1.0.0
-description: "Resume a session by itself when its usage limit resets. /autoresume on schedules a one-shot cron job at the reset time whenever a turn in that session stops on a limit."
+version: 1.1.0
+description: "Resume sessions by themselves when a usage limit resets. /autoresume on covers one session and /autoresume all every chat; a turn that stops on a limit schedules a one-shot cron job at the reset time."
 author: "NousResearch"
 provides_hooks:
   - api_request_error

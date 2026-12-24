@@ -70,22 +70,25 @@ Memory providers (`plugins/memory/*`) and context engines (`plugins/context_engi
 
 ### auto-resume
 
-Continues a session by itself after a provider's usage limit resets. It is off until you turn it on in a session:
+Continues a session by itself after a provider's usage limit resets. It is off until you turn it on, for one session or for all of them:
 
 ```
 /autoresume on     # resume this session after a usage limit
 /autoresume off    # stop, and cancel a scheduled resume
+/autoresume all    # resume every chat of this profile; "off" in a chat leaves that one out
+/autoresume all off
 /autoresume        # show ON or OFF and the scheduled time
 ```
 
-When a turn in that session stops on a usage limit, the plugin schedules a one-shot [cron job](./cron.md) named `auto-resume-<session id>` for 10 seconds after the reset. The job reopens the session in its working directory and sends "Usage limit has reset. Continue seamlessly from where you left off." In a messaging chat the answer is posted to that chat. In a local session it is saved in the session's history.
+When a turn in such a session stops on a usage limit, the plugin schedules a one-shot [cron job](./cron.md) named `auto-resume-<session id>` for 10 seconds after the reset. The job reopens the session in its working directory and sends "Usage limit has reset. Continue seamlessly from where you left off, and answer my last message if it went unanswered." In a messaging chat the answer is posted to that chat. In a local session it is saved in the session's history.
 
-- **One session at a time.** Turning it on in another session moves it there and cancels the first session's scheduled resume. After `/new`, turn it on again.
+- **Each session has its own resume.** Several sessions stopped by one limit restart a minute apart, so they don't hit it again together. After five resumes in a row without a finished turn, a session stops trying.
+- **`all` means chats.** Subagents (see `delegation.auto_resume`), cron jobs and one-shot runs are left alone. After `/new`, a session turned on with `on` must be turned on again; `all` already covers it.
 - **No reset time in the error:** it asks the provider's usage endpoint, where Hermes supports one. If that has no answer either, it tries again after 5 minutes, and once more if the limit is still active. Then it stops until a turn finishes normally.
 - **You continue first:** a turn that finishes normally before the reset cancels the scheduled resume.
 - **The gateway must be running** at the reset time, as for every cron job. A resume missed while the machine was asleep runs when it wakes.
 - **Unattended turn:** the resumed turn runs like `hermes chat -q`. Nobody is there to approve a dangerous command, so `approvals.single_query_mode` decides (blocked by default), and cron stops waiting for it after `cron.script_timeout_seconds` (one hour by default).
-- A message sent while the limit is already known can be refused before a turn starts. That refusal schedules nothing.
+- **A message sent while the limit is already known** is refused before a turn starts. It is kept in the session and schedules a resume too.
 
 **State** — `$HERMES_HOME/auto-resume-state.json`.
 
