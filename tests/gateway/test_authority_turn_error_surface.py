@@ -404,4 +404,32 @@ def test_no_policy_resolution_failure_does_not_misattribute_to_stored_override()
     }
 
 
+def test_turn_refused_during_a_cooldown_reports_its_reset_to_plugins(tmp_path, monkeypatch):
+    """A message sent while the only login is benched never reaches an agent, so ``finalize_turn`` does
+    not run: the refusal itself must tell plugins the turn failed and when the limit lifts."""
+    import time
 
+    from hermes_cli import lifecycle
+    from hermes_cli.runtime_provider import _require_selected_provider
+
+    reset = time.time() + 3600
+    monkeypatch.setattr('hermes_cli.auth.read_credential_pool', lambda _provider: [{
+        'id': 'a', 'label': 'a', 'auth_type': 'oauth', 'access_token': 't', 'last_status': 'exhausted',
+        'last_status_at': time.time(), 'last_error_code': 429, 'last_error_reset_at': reset}])
+    events = []
+    monkeypatch.setattr(lifecycle, 'invoke_hook', lambda name, **kwargs: events.append((name, kwargs)) or [])
+
+    def _benched(**_kwargs):
+        _require_selected_provider('anthropic', SimpleNamespace(inference_base_url=''), None, None)
+
+    from gateway import run_turn_runner
+    refused = []
+    observe = run_turn_runner._observe_refused_turn
+    monkeypatch.setattr(run_turn_runner, '_observe_refused_turn',
+                        lambda ctx, platform, failure: (refused.append(failure), observe(ctx, platform, failure)))
+    _resolution_failed_turn(Platform.LOCAL, _benched)
+    assert refused[0]['agent_persisted'] is False  # else the gateway drops the user's message
+    [ended] = [kwargs for name, kwargs in events if name == 'on_session_end']
+    assert (ended['session_id'], ended['completed'], ended['failed']) == ('sid', False, True)
+    assert (ended['failure_class'], ended['failure_retryable']) == ('rate_limit', True)
+    assert ended['failure_resets_at'] == pytest.approx(reset, abs=5)

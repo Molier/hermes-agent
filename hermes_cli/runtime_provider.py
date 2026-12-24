@@ -12,6 +12,7 @@ import functools
 import json
 import logging
 import re
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -490,15 +491,21 @@ def _anthropic_cfg_base_url(model_cfg: dict[str, Any]) -> str:
     return cfg_base_url if _anthropic_base_url_override_ok(cfg_base_url) else ""
 
 
+def _cooldown_error(provider: str, message: str, reset: float) -> AuthError:
+    """A rate-limit refusal that also carries when it lifts, for ``failure_resets_at``."""
+    return AuthError(message, provider=provider, code=MODEL_RATE_LIMITED_CODE,
+                     retry_after=max(0.0, reset - time.time()))
+
+
 def _anthropic_token_or_raise(*, model: str | None = None) -> str:
     from agent.anthropic_credentials import resolve_anthropic_token
     token = resolve_anthropic_token(model=model)
     if not token:
         # A benched key is not a missing credential; telling the user to re-authenticate
         # would send them chasing a cooldown that lifts on its own.
-        from agent.auxiliary_unavailable import pool_cooldown_message
-        if cooldown := pool_cooldown_message("anthropic", rate_limited_only=True):
-            raise AuthError(cooldown, provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+        from agent.auxiliary_unavailable import pool_cooldown
+        if cooldown := pool_cooldown("anthropic", rate_limited_only=True):
+            raise _cooldown_error("anthropic", *cooldown)
         if model and (unscoped := resolve_anthropic_token()):
             raise AuthError(_anthropic_model_refusal(unscoped, model), provider="anthropic",
                             code=MODEL_RATE_LIMITED_CODE)
@@ -506,9 +513,9 @@ def _anthropic_token_or_raise(*, model: str | None = None) -> str:
         # windows, so it cannot tell a cooldown from an empty store (#128510).
         if model and (reset := _anthropic_model_reset(model)):
             from agent.auxiliary_unavailable import format_local_reset
-            raise AuthError(f"Every Anthropic credential is rate-limited for {model} until {format_local_reset(reset)}; "
-                            "other Claude models remain available (see `hermes auth list`).",
-                            provider="anthropic", code=MODEL_RATE_LIMITED_CODE)
+            raise _cooldown_error(
+                "anthropic", f"Every Anthropic credential is rate-limited for {model} until {format_local_reset(reset)}; "
+                "other Claude models remain available (see `hermes auth list`).", reset)
         raise AuthError(_NO_ANTHROPIC_CREDENTIALS_MSG, provider="anthropic")
     return token
 
@@ -1452,7 +1459,7 @@ def _raise_for_credentialless_bare_custom(requested_provider: str, runtime: dict
 
 def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_base_url) -> None:
     """No rung resolved the named provider. Only a separately specified endpoint can still serve it."""
-    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown_message
+    from agent.auxiliary_unavailable import pool_billing_message, pool_cooldown
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_readiness import missing_credentials_suffix
 
@@ -1460,8 +1467,8 @@ def _require_selected_provider(provider, pconfig, explicit_api_key, explicit_bas
     # /model persists the provider's own endpoint; that alone is not a custom route.
     if url and (str(explicit_api_key or "").strip() or url != normalize_route_base_url(pconfig.inference_base_url)):
         return
-    if cooldown := pool_cooldown_message(provider, rate_limited_only=True):
-        raise AuthError(cooldown, provider=provider, code=MODEL_RATE_LIMITED_CODE)
+    if cooldown := pool_cooldown(provider, rate_limited_only=True):
+        raise _cooldown_error(provider, *cooldown)
     message = pool_billing_message(provider) or (
         f"No usable credentials for provider '{provider}'. Run `hermes auth add {provider}` to sign in."
         f"{missing_credentials_suffix(provider)}")
